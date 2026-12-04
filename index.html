@@ -64,7 +64,7 @@ details summary{cursor:pointer;color:var(--mu)}
   <div class="row"><button id="save">حفظ</button></div>
   <label>نسخة احتياطية: انسخ النص ده واحتفظ به، أو الصق نسخة قديمة واضغط استعادة</label>
   <textarea id="backup"></textarea>
-  <div class="row"><button id="exp">نسخ البيانات</button><button id="imp">استعادة</button></div>
+  <div class="row"><button id="exp">نسخ البيانات</button><button id="newsbtn">إعادة قراءة الأخبار في التحديث الجاي</button><button id="imp">استعادة</button></div>
   <p class="mu">لو مسحت بيانات المتصفح بتضيع التوقعات المحفوظة. الأفضل تضيف الصفحة للشاشة الرئيسية وتحتفظ بنسخة احتياطية.</p>
 </details>
 
@@ -72,15 +72,12 @@ details summary{cursor:pointer;color:var(--mu)}
 "use strict";
 const ALLOWED=["cbe.org.eg","federalreserve.gov"];
 const HORIZON=7, FLAT=0.005;
-const PAGES=[
- ["CBE_rate","https://www.cbe.org.eg/en/economic-research/statistics/cbe-exchange-rates"],
- ["CBE_market_avg","https://www.cbe.org.eg/en/economic-research/statistics/exchange-rates"],
+const RATE_URL="https://www.cbe.org.eg/en/economic-research/statistics/cbe-exchange-rates";
+const NEWS_PAGES=[
  ["CBE_home","https://www.cbe.org.eg/en"],
- ["CBE_MPC_schedule","https://www.cbe.org.eg/en/monetary-policy/mpc-meetings-schedule"],
- ["FED_calendar","https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"],
- ["FED_press_releases","https://www.federalreserve.gov/newsevents/pressreleases.htm"],
- ["FED_H10_rates","https://www.federalreserve.gov/releases/h10/current/"]
+ ["FED_press_releases","https://www.federalreserve.gov/newsevents/pressreleases.htm"]
 ];
+const DOCS_TTL_H=24;
 const SYSTEM="You are a senior macro and FX analyst covering the Egyptian pound against the US dollar. Rules: (1) Use ONLY the official documents provided; never use outside knowledge for facts or numbers. (2) Cite each claim with its document label in square brackets, e.g. [CBE_home]. (3) If a needed fact is missing, say so under data_gaps instead of guessing. (4) The outlook is for the CBE official SELLING rate (EGP per 1 USD) seven days from today, given as a realistic low-high range plus a direction and a confidence level; the range must reflect real uncertainty, not a single point. (5) Do not write buy/sell recommendations. (6) Write in clear Modern Standard Arabic, concise, no filler.";
 const DIR_AR={up:"صعود",down:"هبوط",flat:"استقرار"}, CONF_AR={low:"منخفضة",medium:"متوسطة",high:"عالية"};
 const $=id=>document.getElementById(id);
@@ -89,6 +86,8 @@ const store={
   set key(v){try{localStorage.setItem("dl_key",v)}catch(e){mem.key=v}},
   get model(){try{return localStorage.getItem("dl_model")||"gemini-4-hydrogen"}catch(e){return mem.model||"gemini-4-hydrogen"}},
   set model(v){try{localStorage.setItem("dl_model",v)}catch(e){mem.model=v}},
+  get docs(){try{return JSON.parse(localStorage.getItem("dl_docs")||"null")}catch(e){return mem.docs||null}},
+  set docs(v){try{localStorage.setItem("dl_docs",JSON.stringify(v))}catch(e){mem.docs=v}},
   get data(){try{return JSON.parse(localStorage.getItem("dl_data")||"null")||{forecasts:[]}}catch(e){return mem.data||{forecasts:[]}}},
   set data(v){try{localStorage.setItem("dl_data",JSON.stringify(v))}catch(e){mem.data=v}}
 };
@@ -125,50 +124,65 @@ async function gemini(body){
 const textOf=r=>((r.candidates?.[0]?.content?.parts)||[]).map(p=>p.text||"").join("").trim();
 function hostOk(u){try{const h=new URL(u).hostname;return ALLOWED.some(d=>h===d||h.endsWith("."+d))}catch(e){return false}}
 
-async function readSources(today){
-  const list=PAGES.map(([l,u])=>`[${l}] ${u}`).join("\n");
-  const prompt=`Today is ${today} (Cairo). Open ONLY the pages listed below and report what they say, faithfully, keeping numbers and dates exactly as written. Do not use any other source or prior knowledge.\nFor each page write a section headed with its label in square brackets. Include: exchange rates with their date, the latest monetary policy decision and its date, inflation figures, international reserves, the next meeting dates, and anything on the page that moves the pound or the dollar. If a page could not be opened or lacks something, write MISSING for it.\nPages:\n${list}\nAt the very end output exactly one line: RATE_JSON: {"date":"DD/MM/YYYY","buy":number,"sell":number}  for the US dollar taken from [CBE_rate].`;
-  const res=await gemini({contents:[{role:"user",parts:[{text:prompt}]}],tools:[{url_context:{}}],generationConfig:{temperature:0.1}});
+function metaOf(res){
   const meta=(res.candidates?.[0]?.urlContextMetadata?.urlMetadata)||(res.candidates?.[0]?.url_context_metadata?.url_metadata)||[];
   const sources=meta.map(m=>({url:m.retrievedUrl||m.retrieved_url,ok:/SUCCESS/.test(m.urlRetrievalStatus||m.url_retrieval_status||"")}));
-  const bad=sources.filter(s=>!hostOk(s.url));
+  const bad=sources.filter(x=>!hostOk(x.url));
   if(bad.length)throw new Error("Gemini فتح رابط خارج المصادر الرسمية: "+bad[0].url+" — اتلغى التوقع");
-  const text=textOf(res);
-  const m=/RATE_JSON:\s*(\{[^}]*\})/.exec(text);
-  let rate=null;
-  if(m){try{rate=JSON.parse(m[1])}catch(e){}}
-  const cbeOk=sources.some(s=>s.ok&&/cbe-exchange-rates/.test(s.url||""));
-  if(!cbeOk)throw new Error("لم تُقرأ صفحة سعر المركزي. جرّب التحديث بعد دقيقة.");
-  if(!rate||!(rate.sell>20&&rate.sell<200)||!dmy2iso(rate.date))throw new Error("تعذّر استخراج سعر المركزي من الصفحة بشكل موثوق.");
-  const doc=text.replace(/RATE_JSON:.*$/m,"").trim();
-  return {doc,rate:{date:dmy2iso(rate.date),buy:+rate.buy,sell:+rate.sell},sources};
+  return sources;
 }
-
+async function getDocs(force){
+  const c=store.docs;
+  if(!force&&c&&(Date.now()-c.ts)<DOCS_TTL_H*3600e3)return c;
+  const list=NEWS_PAGES.map(([l,u])=>`[${l}] ${u}`).join("\n");
+  const prompt=`Open ONLY the pages listed below and report what they say, faithfully, keeping numbers and dates exactly as written. Do not use any other source or prior knowledge.\nFor each page write a section headed with its label in square brackets. Include only what moves the Egyptian pound or the US dollar: the latest monetary policy decisions with dates, inflation, international reserves, next meeting dates, the latest FOMC statement and rate decision. Be brief. If a page could not be opened or lacks something, write MISSING for it.\nPages:\n${list}`;
+  try{
+    const res=await gemini({contents:[{role:"user",parts:[{text:prompt}]}],tools:[{url_context:{}}],generationConfig:{temperature:0.1}});
+    const sources=metaOf(res);
+    const text=textOf(res);
+    if(!sources.some(x=>x.ok)||!text)throw new Error("لم تُقرأ صفحات الأخبار الرسمية");
+    const d={ts:Date.now(),text,sources};
+    store.docs=d;return d;
+  }catch(e){
+    if(c&&!/خارج المصادر/.test(e.message))return c;
+    throw e;
+  }
+}
 function scorecard(fs){
   const done=fs.filter(f=>f.result);
   const n=done.length;
   return {n,inRange:done.filter(f=>f.result.in_range).length,dirOk:done.filter(f=>f.result.direction_ok).length};
 }
 
-async function makeForecast(today,src,store_){
-  const sc=scorecard(store_.forecasts);
+function parseJson(t){
+  t=t.replace(/^```(?:json)?|```$/gm,"").trim();
+  const i=t.indexOf("{"),j=t.lastIndexOf("}");
+  if(i<0||j<i)throw new Error("رد غير صالح من الموديل");
+  return JSON.parse(t.slice(i,j+1));
+}
+async function makeForecast(today,docs,data){
+  const sc=scorecard(data.forecasts);
   const parts=[
    `Today: ${today} (Cairo). Forecast horizon: ${addDays(today,HORIZON)}.`,
-   `Current official CBE rate (read from the official page, dated ${src.rate.date}): buy ${src.rate.buy}, sell ${src.rate.sell}.`,
+   `Open this official page now and read the US dollar rate from it: [CBE_rate] ${RATE_URL}`,
    `Track record so far: ${JSON.stringify(sc)}.`,
    "Lessons from your own past mistakes: none yet.",
-   'Return ONLY JSON with these keys: summary (string, Arabic, 3-5 sentences), drivers (list of Arabic strings, each citing a [label]), outlook_low (number), outlook_high (number), direction (one of: up, down, flat), confidence (one of: low, medium, high), invalidators (list of Arabic strings: what would make this forecast wrong), data_gaps (list of Arabic strings).',
-   "\n===== OFFICIAL DOCUMENTS (extracted from the official pages) =====\n"+src.doc
+   'Return ONLY JSON (no other text) with these keys: base_date (string DD/MM/YYYY, the date shown on the CBE page for the rate), base_buy (number, USD buy rate), base_sell (number, USD sell rate), summary (string, Arabic, 3-5 sentences), drivers (list of Arabic strings, each citing a [label]), outlook_low (number), outlook_high (number), direction (one of: up, down, flat), confidence (one of: low, medium, high), invalidators (list of Arabic strings: what would make this forecast wrong), data_gaps (list of Arabic strings).',
+   "\n===== OFFICIAL NEWS DOCUMENTS (read earlier from the official pages) =====\n"+docs.text
   ];
-  const res=await gemini({systemInstruction:{parts:[{text:SYSTEM}]},contents:[{role:"user",parts:[{text:parts.join("\n")}]}],generationConfig:{temperature:0.3,responseMimeType:"application/json"}});
-  let raw=textOf(res).replace(/^```(?:json)?|```$/gm,"").trim();
-  const d=JSON.parse(raw);
+  const res=await gemini({systemInstruction:{parts:[{text:SYSTEM}]},contents:[{role:"user",parts:[{text:parts.join("\n")}]}],tools:[{url_context:{}}],generationConfig:{temperature:0.3}});
+  const sources=metaOf(res);
+  if(!sources.some(x=>x.ok&&/cbe-exchange-rates/.test(x.url||"")))throw new Error("لم تُقرأ صفحة سعر المركزي. جرّب التحديث بعد دقيقة.");
+  const d=parseJson(textOf(res));
+  const rate={date:dmy2iso(d.base_date),buy:+d.base_buy,sell:+d.base_sell};
+  if(!(rate.sell>20&&rate.sell<200)||!rate.date)throw new Error("تعذّر استخراج سعر المركزي من الصفحة بشكل موثوق.");
   let lo=+d.outlook_low,hi=+d.outlook_high;
   if(!(lo>0&&hi>0))throw new Error("رد غير صالح من الموديل");
   [lo,hi]=[Math.min(lo,hi),Math.max(lo,hi)];
   const arr=x=>(Array.isArray(x)?x:[]).map(String);
-  return {low:lo,high:hi,direction:DIR_AR[d.direction]?d.direction:"flat",confidence:CONF_AR[d.confidence]?d.confidence:"low",
-    summary:String(d.summary||""),drivers:arr(d.drivers),invalidators:arr(d.invalidators),data_gaps:arr(d.data_gaps)};
+  return {rate,sources:sources.concat(docs.sources||[]).filter((x,i,a)=>a.findIndex(y=>y.url===x.url)===i),
+    fc:{low:lo,high:hi,direction:DIR_AR[d.direction]?d.direction:"flat",confidence:CONF_AR[d.confidence]?d.confidence:"low",
+    summary:String(d.summary||""),drivers:arr(d.drivers),invalidators:arr(d.invalidators),data_gaps:arr(d.data_gaps)}};
 }
 
 function scoreDue(data,rate,today){
@@ -190,14 +204,14 @@ async function run(){
   running=true;$("go").disabled=true;$("bar").classList.add("running");
   try{
     const today=cairoToday();
-    setStatus("بيقرأ المصادر الرسمية (المركزي والفيدرالي)…");
-    const src=await readSources(today);
+    setStatus("بيجهّز الأخبار الرسمية…");
+    const docs=await getDocs(false);
+    setStatus("بيقرأ سعر المركزي ويكتب التوقع…");
     const data=store.data;
-    const scored=scoreDue(data,src.rate,today);
-    setStatus("بيحلل ويكتب التوقع…");
-    const fc=await makeForecast(today,src,data);
-    const rec={date:today,target:addDays(today,HORIZON),base_sell:src.rate.sell,base_buy:src.rate.buy,base_date:src.rate.date,...fc,
-      sources:src.sources,result:null};
+    const out=await makeForecast(today,docs,data);
+    const scored=scoreDue(data,out.rate,today);
+    const rec={date:today,target:addDays(today,HORIZON),base_sell:out.rate.sell,base_buy:out.rate.buy,base_date:out.rate.date,...out.fc,
+      sources:out.sources,result:null};
     data.forecasts=data.forecasts.filter(f=>f.date!==today||f.result);
     data.forecasts.push(rec);
     data.forecasts.sort((a,b)=>a.date<b.date?-1:1);
@@ -240,13 +254,14 @@ function render(){
   <div class="card"><h2>سجل الأداء</h2>
     <div class="mu">${sc.n?`اتقيّم ${sc.n} توقع · النطاق صح ${sc.inRange}/${sc.n} · الاتجاه صح ${sc.dirOk}/${sc.n}`:"لسه مفيش توقع اتقيّم (التقييم بعد 7 أيام)."}</div>
     <table><tr><th>التاريخ</th><th>النطاق</th><th>الاتجاه</th><th>النتيجة</th></tr>${hist}</table></div>
-  <div class="card"><h2>المصادر</h2><ul>${srcs}</ul><div class="mu">كلها من المركزي المصري والفيدرالي فقط. الصفحة بترفض أي رابط غيرهم.</div></div>`;
+  <div class="card"><h2>المصادر</h2><ul>${srcs}</ul><div class="mu">كلها من المركزي المصري والفيدرالي فقط (الأخبار بتتقرا مرة كل 24 ساعة، وسعر المركزي في كل تحديث). الصفحة بترفض أي رابط غيرهم.</div></div>`;
 }
 
 $("go").onclick=run;
 $("key").value=store.key;$("model").value=store.model;
 $("save").onclick=()=>{store.key=$("key").value.trim();store.model=$("model").value.trim()||"gemini-4-hydrogen";setStatus("اتحفظ.")};
 $("exp").onclick=async()=>{const t=JSON.stringify(store.data);$("backup").value=t;try{await navigator.clipboard.writeText(t);setStatus("اتنسخ.")}catch(e){$("backup").select();setStatus("انسخه يدويًا من الخانة.")}};
+$("newsbtn").onclick=()=>{store.docs=null;setStatus("الأخبار هتتقرا من جديد في التحديث الجاي.")};
 $("imp").onclick=()=>{try{const d=JSON.parse($("backup").value);if(!Array.isArray(d.forecasts))throw 0;store.data=d;render();setStatus("اتستعادت البيانات.")}catch(e){setStatus("النص مش نسخة صالحة.",true)}};
 const io=new IntersectionObserver(([e])=>$("bar").classList.toggle("scrolled",!e.isIntersecting),{rootMargin:"-56px 0px 0px 0px"});
 io.observe($("status"));
