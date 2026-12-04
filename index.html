@@ -61,6 +61,8 @@ details summary{cursor:pointer;color:var(--mu)}
   <input id="key" type="password" autocomplete="off" placeholder="AIza...">
   <label>اسم الموديل</label>
   <input id="model" type="text">
+  <label>موديل بديل (بيتجرب لوحده لو الأساسي مشغول، سيبه فاضي لو مش عايزه)</label>
+  <input id="model2" type="text">
   <div class="row"><button id="save">حفظ</button></div>
   <label>نسخة احتياطية: انسخ النص ده واحتفظ به، أو الصق نسخة قديمة واضغط استعادة</label>
   <textarea id="backup"></textarea>
@@ -70,6 +72,7 @@ details summary{cursor:pointer;color:var(--mu)}
 
 <script>
 "use strict";
+let running=false;
 const ALLOWED=["cbe.org.eg","federalreserve.gov"];
 const HORIZON=7, FLAT=0.005;
 const RATE_URL="https://www.cbe.org.eg/en/economic-research/statistics/cbe-exchange-rates";
@@ -86,6 +89,8 @@ const store={
   set key(v){try{localStorage.setItem("dl_key",v)}catch(e){mem.key=v}},
   get model(){try{return localStorage.getItem("dl_model")||"gemini-4-hydrogen"}catch(e){return mem.model||"gemini-4-hydrogen"}},
   set model(v){try{localStorage.setItem("dl_model",v)}catch(e){mem.model=v}},
+  get model2(){try{const v=localStorage.getItem("dl_model2");return v===null?"gemini-3.8-flash":v}catch(e){return mem.model2??"gemini-3.8-flash"}},
+  set model2(v){try{localStorage.setItem("dl_model2",v)}catch(e){mem.model2=v}},
   get docs(){try{return JSON.parse(localStorage.getItem("dl_docs")||"null")}catch(e){return mem.docs||null}},
   set docs(v){try{localStorage.setItem("dl_docs",JSON.stringify(v))}catch(e){mem.docs=v}},
   get data(){try{return JSON.parse(localStorage.getItem("dl_data")||"null")||{forecasts:[]}}catch(e){return mem.data||{forecasts:[]}}},
@@ -99,14 +104,16 @@ const fmt=i=>String(i||'').split('-').reverse().join('/');
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const num=x=>Number(x).toFixed(2);
-function setStatus(t,err){const s=$("status");s.textContent=t||"";s.className=err?"err":""}
+let t0=0,base="";
+function setStatus(t,err){base=t||"";const s=$("status");const el=(running&&t0&&!err)?` · ${Math.round((Date.now()-t0)/1000)}ث`:"";s.textContent=base+el;s.className=err?"err":""}
+setInterval(()=>{if(running)setStatus(base)},1000);
 
 /* ---------- Gemini ---------- */
-const WAITS=[15,30,60,90];
-async function gemini(body){
-  const url=`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(store.model)}:generateContent`;
+const WAITS=[10,20,40], WAITS2=[10];
+async function geminiOn(model,body,waits){
+  const url=`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
   let last;
-  for(let i=0;i<=WAITS.length;i++){
+  for(let i=0;i<=waits.length;i++){
     try{
       const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":store.key},body:JSON.stringify(body)});
       const txt=await r.text();
@@ -114,12 +121,20 @@ async function gemini(body){
       return JSON.parse(txt);
     }catch(e){
       last=e;
-      const temp=e.temp||e instanceof TypeError;
-      if(!temp||i===WAITS.length)break;
-      for(let s=WAITS[i];s>0;s--){setStatus(`Gemini مشغول، إعادة المحاولة بعد ${s} ثانية (${i+2}/${WAITS.length+1})`);await sleep(1000)}
+      if(e instanceof TypeError)e.temp=true;
+      if(!e.temp||i===waits.length)break;
+      for(let s=waits[i];s>0;s--){setStatus(`${model} مشغول، إعادة المحاولة بعد ${s} ثانية (${i+2}/${waits.length+1})`);await sleep(1000)}
     }
   }
   throw last;
+}
+async function gemini(body){
+  try{return await geminiOn(store.model,body,WAITS)}
+  catch(e){
+    const m2=store.model2;
+    if(e.temp&&m2&&m2!==store.model){setStatus(`${store.model} مشغول، بجرّب ${m2}…`);return await geminiOn(m2,body,WAITS2)}
+    throw e;
+  }
 }
 const textOf=r=>((r.candidates?.[0]?.content?.parts)||[]).map(p=>p.text||"").join("").trim();
 function hostOk(u){try{const h=new URL(u).hostname;return ALLOWED.some(d=>h===d||h.endsWith("."+d))}catch(e){return false}}
@@ -197,11 +212,10 @@ function scoreDue(data,rate,today){
   return n;
 }
 
-let running=false;
 async function run(){
   if(running)return;
   if(!store.key){$("settings").open=true;setStatus("حط مفتاح Gemini في الإعدادات الأول.",true);return}
-  running=true;$("go").disabled=true;$("bar").classList.add("running");
+  running=true;t0=Date.now();$("go").disabled=true;$("bar").classList.add("running");
   try{
     const today=cairoToday();
     setStatus("بيجهّز الأخبار الرسمية…");
@@ -216,7 +230,7 @@ async function run(){
     data.forecasts.push(rec);
     data.forecasts.sort((a,b)=>a.date<b.date?-1:1);
     store.data=data;
-    setStatus(scored?`اتحدّث وتم تقييم ${scored} توقع قديم.`:"اتحدّث.");
+    setStatus((scored?`اتحدّث وتم تقييم ${scored} توقع قديم`:"اتحدّث")+` · خد ${Math.round((Date.now()-t0)/1000)} ثانية.`);
     render();
   }catch(e){
     setStatus("حصل خطأ: "+(e.message||e),true);
@@ -258,8 +272,8 @@ function render(){
 }
 
 $("go").onclick=run;
-$("key").value=store.key;$("model").value=store.model;
-$("save").onclick=()=>{store.key=$("key").value.trim();store.model=$("model").value.trim()||"gemini-4-hydrogen";setStatus("اتحفظ.")};
+$("key").value=store.key;$("model").value=store.model;$("model2").value=store.model2;
+$("save").onclick=()=>{store.key=$("key").value.trim();store.model=$("model").value.trim()||"gemini-4-hydrogen";store.model2=$("model2").value.trim();setStatus("اتحفظ.")};
 $("exp").onclick=async()=>{const t=JSON.stringify(store.data);$("backup").value=t;try{await navigator.clipboard.writeText(t);setStatus("اتنسخ.")}catch(e){$("backup").select();setStatus("انسخه يدويًا من الخانة.")}};
 $("newsbtn").onclick=()=>{store.docs=null;setStatus("الأخبار هتتقرا من جديد في التحديث الجاي.")};
 $("imp").onclick=()=>{try{const d=JSON.parse($("backup").value);if(!Array.isArray(d.forecasts))throw 0;store.data=d;render();setStatus("اتستعادت البيانات.")}catch(e){setStatus("النص مش نسخة صالحة.",true)}};
